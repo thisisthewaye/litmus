@@ -2,4 +2,4 @@
 
 Multi-chain wallet integrity checker (EVM, BTC, XRP, Tron, Solana) with live history checks, batch file upload, auto-synced SQLite threat intel, PDF reports, and optional LLM summaries.
 
-Wallet addresses only — never enter a seed phrase or private key.
+Input wallet addresses only — never enter a seed phrase or private key.
