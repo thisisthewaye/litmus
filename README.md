@@ -1,5 +1,5 @@
 ﻿# litmus
 
-Role-aware multi-chain wallet auditor for sender fraud, laundering hops, and recipient compromise with optional pluggable LLM explanations.
+Multi-chain wallet integrity checker (EVM, BTC, XRP, Tron, Solana) with live history checks, batch file upload, auto-synced SQLite threat intel, PDF reports, and optional LLM summaries.
 
-Public wallet addresses only — never enter a seed phrase or private key.
+Wallet addresses only — never enter a seed phrase or private key.
