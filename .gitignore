@@ -1,0 +1,6 @@
+﻿.venv/
+.env
+data/llm_profiles.json
+__pycache__/
+*.pyc
+.pytest_cache/
