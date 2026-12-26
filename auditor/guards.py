@@ -1,4 +1,4 @@
-﻿import re
+import re
 
 HEX_KEY_RE = re.compile(r"^(0x)?[a-fA-F0-9]{64}$")
 WORD_RE = re.compile(r"^[a-z]+$")

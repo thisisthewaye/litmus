@@ -1,4 +1,5 @@
-﻿import os
+import hashlib
+import os
 import re
 import httpx
 from auditor.feeds import normalize_address
@@ -8,17 +9,52 @@ BTC_RE = re.compile(r"^(bc1[a-zA-HJ-NP-Z0-9]{25,62}|[13][a-km-zA-HJ-NP-Z1-9]{25,
 SOL_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 TRON_RE = re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$")
 
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+def _is_valid_solana_pubkey(addr: str) -> bool:
+    num = 0
+    for ch in addr:
+        idx = _B58.find(ch)
+        if idx < 0:
+            return False
+        num = num * 58 + idx
+    pad = len(addr) - len(addr.lstrip("1"))
+    raw = (b"\x00" * pad) + num.to_bytes((num.bit_length() + 7) // 8, "big")
+    return len(raw) == 32
+
+
+XRP_RE = re.compile(r"^r[rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz]{24,34}$")
+_XRP_B58 = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
+
+def _is_valid_xrpl_address(addr: str) -> bool:
+    if not XRP_RE.match(addr):
+        return False
+    num = 0
+    for ch in addr:
+        idx = _XRP_B58.find(ch)
+        if idx < 0:
+            return False
+        num = num * 58 + idx
+    pad = len(addr) - len(addr.lstrip("r"))
+    raw = (b"\x00" * pad) + num.to_bytes((num.bit_length() + 7) // 8, "big")
+    if len(raw) != 25 or raw[0] != 0x00:
+        return False
+    body, checksum = raw[:-4], raw[-4:]
+    return hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4] == checksum
+
 def detect_chain(address: str, hint: str | None = None) -> str:
     if hint:
         return hint.strip().lower()
     addr = address.strip()
+    if XRP_RE.match(addr) and _is_valid_xrpl_address(addr):
+        return "xrpl"
     if EVM_RE.match(addr):
         return "evm"
     if BTC_RE.match(addr):
         return "bitcoin"
     if TRON_RE.match(addr):
         return "tron"
-    if SOL_RE.match(addr):
+    if SOL_RE.match(addr) and _is_valid_solana_pubkey(addr):
         return "solana"
     raise ValueError(f"Unsupported or invalid wallet address: {address}")
 
@@ -60,7 +96,10 @@ async def fetch_multichain_snapshot(
 ) -> dict:
     chain = detect_chain(address, chain_hint)
     norm = normalize_address(chain, address)
-    outbound_count, total_count = await _fetch_live_counts(chain, norm)
+    try:
+        outbound_count, total_count = await _fetch_live_counts(chain, norm)
+    except Exception:
+        outbound_count, total_count = 0, 0
     block_label = blocklist.get((chain, norm))
 
     return {
@@ -79,3 +118,4 @@ async def fetch_multichain_snapshot(
         "eip7702_or_proxy_hijack": False,
         "sudden_dormancy_break": False,
     }
+

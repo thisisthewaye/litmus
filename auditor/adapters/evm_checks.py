@@ -1,4 +1,4 @@
-﻿import httpx
+import httpx
 
 async def check_evm_delegation(address: str, rpc_url: str, trusted_delegates: set[str]) -> dict:
     async with httpx.AsyncClient(timeout=10.0) as client:

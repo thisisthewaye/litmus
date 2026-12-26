@@ -1,4 +1,4 @@
-﻿from dataclasses import asdict
+from dataclasses import asdict
 import os
 import time
 from dotenv import load_dotenv
@@ -272,3 +272,344 @@ async def llm_settings_page() -> str:
   </script>
 </body>
 </html>"""
+
+from auditor.ui import HOME_HTML
+
+@app.get("/", response_class=HTMLResponse)
+async def home_page() -> str:
+    return HOME_HTML
+
+from fastapi import File, Form, UploadFile
+from auditor.file_parser import extract_addresses_from_file
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+@app.post("/check-file")
+async def check_wallets_from_file(
+    file: UploadFile = File(...),
+    explain_with_ai: bool = Form(False),
+    hash_algorithm: str = Form("sha256"),
+) -> dict:
+    raw = await file.read()
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 5 MB limit.")
+    try:
+        addresses = extract_addresses_from_file(file.filename or "", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await check_wallets(
+        SimpleCheckRequest(
+            addresses=addresses,
+            explain_with_ai=explain_with_ai,
+            hash_algorithm=hash_algorithm,
+        )
+    )
+
+from auditor.history_fetchers import (
+    fetch_evm_eip7702,
+    fetch_evm_token_sweeps,
+    fetch_solana_transfers,
+    fetch_tron_transfers,
+    fetch_xrpl_transfers,
+)
+
+COMPROMISE_CODES = {
+    "AUTO_SWEEPER_BOT",
+    "RISKY_APPROVALS",
+    "DELEGATION_HIJACK",
+    "SOLANA_TOKEN_DELEGATE",
+    "TRON_MULTISIG_TAKEOVER",
+    "DORMANT_TAKEOVER",
+    "SENDER_COMPROMISED_CONTROL",
+    "SENDER_DORMANT_TAKEOVER",
+}
+
+LAUNDERING_CODES = {
+    "SENDER_BLOCKLIST_HIT",
+    "RECIPIENT_BLOCKLIST_HIT",
+    "MIXER_FUNDING",
+    "SENDER_LAUNDERING_TAINT",
+    "SENDER_PEEL_CHAIN",
+    "SENDER_RAPID_FANOUT",
+    "DUST_OR_POISONING",
+    "BURNER_SPRAY",
+}
+
+class SimpleCheckRequest(BaseModel):
+    addresses: list[str] = Field(min_length=1)
+    explain_with_ai: bool = False
+    hash_algorithm: str = "sha256"
+
+def _ensure_fresh_feeds(feed_path: str, warnings: list[str]) -> dict[tuple[str, str], str]:
+    max_age = 6 * 3600
+    needs_sync = (not os.path.exists(feed_path)) or (
+        (time.time() - os.path.getmtime(feed_path)) > max_age
+    )
+    if needs_sync:
+        stats = sync_configured_feeds(feed_path)
+        if stats.get("failed"):
+            warnings.append("Some public sanctions feed URLs could not be reached.")
+    return load_blocklist(feed_path)
+
+import asyncio
+from fastapi import File, Form, UploadFile
+from fastapi.responses import Response
+from auditor.file_parser import extract_addresses_from_file
+from auditor.pdf_report import render_pdf_report
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+LIVE_CONCURRENCY = 10
+MAX_LIVE_ENRICH_PER_BATCH = 40
+
+async def _scan_single_wallet(
+    raw_addr: str,
+    blocklist: dict[tuple[str, str], str],
+    flagged_set: set[str],
+    sem: asyncio.Semaphore,
+    allow_live: bool,
+) -> tuple[dict, list[str]]:
+    cleaned = assert_public_address_only(raw_addr)
+    chain = detect_chain(cleaned) if "detect_chain" in globals() else (
+        "evm" if cleaned.startswith("0x")
+        else "bitcoin" if cleaned.startswith(("bc1", "1", "3"))
+        else "xrpl" if cleaned.startswith("r")
+        else "tron" if cleaned.startswith("T")
+        else "solana"
+    )
+    addr = cleaned.lower() if chain == "evm" else cleaned
+    label = blocklist.get((chain, addr)) or next(
+        (v for (c, a), v in blocklist.items() if c == chain and a.lower() == addr.lower()),
+        None,
+    )
+    sources = ["public_sanctions_feeds"]
+    wallet_warnings: list[str] = []
+    tx_scanned = 0
+
+    snap: dict = {
+        "chain": chain,
+        "address": addr,
+        "sanctioned_or_known_scam": label is not None,
+        "blocklist_label": label,
+        "outbound_tx_count": 0,
+        "total_tx_count": 0,
+        "funded_by_mixer": False,
+        "wallet_age_days": 999,
+        "dust_attack_pattern": False,
+        "deployed_unverified_drainer": False,
+        "rapid_sweep_after_deposit": False,
+        "unlimited_risky_approvals": 0,
+        "eip7702_or_proxy_hijack": False,
+        "sudden_dormancy_break": False,
+    }
+
+    if label is None and allow_live:
+        async with sem:
+            if chain == "evm":
+                sources.append("evm_tx_history_api")
+                try:
+                    transfers = await fetch_evm_transfers(addr)
+                    tx_scanned = len(transfers)
+                    snap.update(analyze_tx_history(transfers, int(time.time()), flagged_set))
+                except Exception as exc:
+                    wallet_warnings.append(f"EVM history unavailable for {addr}: {exc}")
+
+                sources.append("evm_token_sweep_check")
+                try:
+                    if await fetch_evm_token_sweeps(addr):
+                        snap["rapid_sweep_after_deposit"] = True
+                except Exception as exc:
+                    wallet_warnings.append(f"EVM token sweep check unavailable for {addr}: {exc}")
+
+                sources.append("evm_eip7702_rpc")
+                try:
+                    snap.update(await fetch_evm_eip7702(addr, trusted_delegates=set()))
+                except Exception as exc:
+                    wallet_warnings.append(f"EVM delegation RPC unavailable for {addr}: {exc}")
+
+            elif chain == "bitcoin":
+                sources.append("mempool_btc_history_api")
+                try:
+                    transfers = await fetch_btc_transfers(addr)
+                    tx_scanned = len(transfers)
+                    snap.update(analyze_tx_history(transfers, int(time.time()), flagged_set))
+                except Exception as exc:
+                    wallet_warnings.append(f"Bitcoin history unavailable for {addr}: {exc}")
+
+            elif chain == "xrpl":
+                sources.append("xrpl_account_tx_rpc")
+                try:
+                    transfers = await fetch_xrpl_transfers(addr)
+                    tx_scanned = len(transfers)
+                    snap.update(analyze_tx_history(transfers, int(time.time()), flagged_set))
+                except Exception as exc:
+                    wallet_warnings.append(f"XRP Ledger history unavailable for {addr}: {exc}")
+
+            elif chain == "tron":
+                sources.append("trongrid_history_api")
+                try:
+                    transfers = await fetch_tron_transfers(addr)
+                    tx_scanned = len(transfers)
+                    snap.update(analyze_tx_history(transfers, int(time.time()), flagged_set))
+                except Exception as exc:
+                    wallet_warnings.append(f"Tron history unavailable for {addr}: {exc}")
+
+            elif chain == "solana":
+                sources.append("solana_rpc_signatures")
+                try:
+                    transfers = await fetch_solana_transfers(addr)
+                    tx_scanned = len(transfers)
+                    snap.update(analyze_tx_history(transfers, int(time.time()), flagged_set))
+                except Exception as exc:
+                    wallet_warnings.append(f"Solana RPC unavailable for {addr}: {exc}")
+    elif label is None and not allow_live:
+        wallet_warnings.append(
+            f"Skipped live RPC for {addr} (batch cap of {MAX_LIVE_ENRICH_PER_BATCH} unlisted live lookups reached; local blocklist checked)."
+        )
+
+    sender_v = evaluate_sender(snap)
+    rec_v = evaluate_recipient(snap)
+    merged: dict[str, dict] = {}
+    for item in [*sender_v.findings, *rec_v.findings]:
+        merged.setdefault(item.evidence, asdict(item))
+
+    score = max(0, 100 - sum(f["points"] for f in merged.values()))
+    tier = (
+        "critical" if score <= 30
+        else "high" if score <= 60
+        else "moderate" if score <= 85
+        else "low"
+    )
+    action = _tier_to_action(tier)
+    if action == "Proceed" and wallet_warnings:
+        action = "Verify Out-of-Band"
+
+    codes = {f["code"] for f in merged.values()}
+    label_text = str(snap.get("blocklist_label") or "").lower()
+    wallet_entry = {
+        "address": addr,
+        "chain": chain,
+        "tx_scanned": tx_scanned,
+        "score": score,
+        "tier": tier,
+        "action": action,
+        "takeover_indicators": bool(codes & COMPROMISE_CODES) or ("compromised" in label_text),
+        "illicit_flow_indicators": bool(codes & LAUNDERING_CODES),
+        "findings": list(merged.values()),
+        "sources_checked": sources,
+        "incomplete": bool(wallet_warnings),
+    }
+    return wallet_entry, wallet_warnings
+
+@app.post("/check")
+async def check_wallets(req: SimpleCheckRequest) -> dict:
+    feed_path = os.getenv("SANCTIONS_FEED_FILE", "data/blocklist.csv")
+    warnings: list[str] = []
+    blocklist = _ensure_fresh_feeds(feed_path, warnings)
+    for (c, a), meta in load_intel_map(DEFAULT_DB_PATH).items():
+        blocklist[(c, a)] = f"{meta['reason_detail']} (Source: {meta['source_url']})"
+    flagged_set = {addr for (_, addr) in blocklist.keys()}
+    sem = asyncio.Semaphore(LIVE_CONCURRENCY)
+
+    live_budget = MAX_LIVE_ENRICH_PER_BATCH
+    tasks = []
+    try:
+        for raw_addr in req.addresses:
+            cleaned = assert_public_address_only(raw_addr)
+            norm_low = cleaned.lower()
+            in_local = any(a.lower() == norm_low for (_, a) in blocklist.keys())
+            allow_live = False
+            if not in_local and live_budget > 0:
+                allow_live = True
+                live_budget -= 1
+            tasks.append(_scan_single_wallet(cleaned, blocklist, flagged_set, sem, allow_live))
+        results = await asyncio.gather(*tasks)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    wallets_out = [w for w, _ in results]
+    for _, w_warns in results:
+        warnings.extend(w_warns)
+
+    overall_action = max((w["action"] for w in wallets_out), key=lambda a: ACTION_RANK[a])
+    audit_result = {
+        "overall_action": overall_action,
+        "scan_status": "partial" if warnings else "complete",
+        "warnings": warnings[:30],
+        "wallets": wallets_out,
+    }
+    return build_evidence_bundle(audit_result, algorithm=req.hash_algorithm)
+
+@app.post("/check-file")
+async def check_wallets_from_file(
+    file: UploadFile = File(...),
+    explain_with_ai: bool = Form(False),
+    hash_algorithm: str = Form("sha256"),
+) -> dict:
+    raw = await file.read()
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 5 MB limit.")
+    try:
+        addresses = extract_addresses_from_file(file.filename or "", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await check_wallets(
+        SimpleCheckRequest(
+            addresses=addresses,
+            explain_with_ai=explain_with_ai,
+            hash_algorithm=hash_algorithm,
+        )
+    )
+
+@app.post("/report-pdf")
+async def export_report_pdf(bundle: dict) -> Response:
+    pdf_bytes = render_pdf_report(bundle)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="litmus-check-report.pdf"'},
+    )
+
+from auditor.intel_db import (
+    DEFAULT_DB_PATH,
+    discover_and_store_feeds,
+    load_intel_map,
+    migrate_csv_into_db,
+)
+
+async def _periodic_intel_sync() -> None:
+    hours = max(1, int(os.getenv("THREAT_SYNC_INTERVAL_HOURS", "6")))
+    while True:
+        try:
+            await asyncio.to_thread(discover_and_store_feeds, DEFAULT_DB_PATH)
+        except Exception:
+            pass
+        await asyncio.sleep(hours * 3600)
+
+@app.on_event("startup")
+async def _start_intel_scheduler() -> None:
+    migrate_csv_into_db(os.getenv("SANCTIONS_FEED_FILE", "data/blocklist.csv"), DEFAULT_DB_PATH)
+    asyncio.create_task(_periodic_intel_sync())
+
+@app.post("/intel/sync")
+async def trigger_intel_sync() -> dict:
+    return await asyncio.to_thread(discover_and_store_feeds, DEFAULT_DB_PATH)
+
+@app.get("/intel/stats")
+async def get_intel_stats() -> dict:
+    records = load_intel_map(DEFAULT_DB_PATH)
+    by_reason: dict[str, int] = {}
+    for meta in records.values():
+        by_reason[meta["reason"]] = by_reason.get(meta["reason"], 0) + 1
+    return {"total": len(records), "by_reason": by_reason}
+
+FAVICON_SVG = (
+    '<svg xmlns="http://w3.org" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="#111827"/>'
+    '<text x="16" y="22" font-family="system-ui,sans-serif" font-size="18" '
+    'font-weight="700" fill="#ffffff" text-anchor="middle">L</text>'
+    '</svg>'
+)
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    return Response(content=FAVICON_SVG, media_type="image/svg+xml")

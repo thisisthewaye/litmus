@@ -1,4 +1,4 @@
-﻿from dataclasses import dataclass, field
+from dataclasses import dataclass, field
 
 @dataclass
 class RiskFinding:
@@ -16,11 +16,11 @@ class AddressVerdict:
     findings: list[RiskFinding] = field(default_factory=list)
 
 def _tier(score: int) -> str:
-    if score >= 70:
+    if score <= 30:
         return "critical"
-    if score >= 40:
+    if score <= 60:
         return "high"
-    if score >= 15:
+    if score <= 85:
         return "moderate"
     return "low"
 
@@ -28,7 +28,7 @@ def evaluate_sender(snapshot: dict) -> AddressVerdict:
     findings: list[RiskFinding] = []
     if snapshot.get("sanctioned_or_known_scam"):
         label = snapshot.get("blocklist_label") or "local sanctions/scam list"
-        findings.append(RiskFinding("SENDER_BLOCKLIST_HIT", 80, f"Matched blocklist ({label})."))
+        findings.append(RiskFinding("SENDER_BLOCKLIST_HIT", 80, f"Flagged reason: {label}"))
     if snapshot.get("funded_by_mixer"):
         findings.append(RiskFinding("MIXER_FUNDING", 35, "Initial gas came from a flagged mixer cluster."))
     if snapshot.get("flagged_inbound_taint", 0) > 0:
@@ -79,7 +79,7 @@ def evaluate_sender(snapshot: dict) -> AddressVerdict:
     if snapshot.get("deployed_unverified_drainer"):
         findings.append(RiskFinding("DRAINER_DEPLOYER", 50, "Deployed a contract flagged for Permit/approval drains."))
 
-    score = min(100, sum(f.points for f in findings))
+    score = max(0, 100 - sum(f.points for f in findings))
     return AddressVerdict(
         snapshot["address"],
         snapshot.get("chain", "evm"),
@@ -93,7 +93,7 @@ def evaluate_recipient(snapshot: dict) -> AddressVerdict:
     findings: list[RiskFinding] = []
     if snapshot.get("sanctioned_or_known_scam"):
         label = snapshot.get("blocklist_label") or "local sanctions/scam list"
-        findings.append(RiskFinding("RECIPIENT_BLOCKLIST_HIT", 80, f"Matched blocklist ({label})."))
+        findings.append(RiskFinding("RECIPIENT_BLOCKLIST_HIT", 80, f"Flagged reason: {label}"))
     if snapshot.get("rapid_sweep_after_deposit"):
         findings.append(RiskFinding("AUTO_SWEEPER_BOT", 55, "Inbound funds leave within 1–2 blocks to one collector."))
     if snapshot.get("unlimited_risky_approvals", 0) > 0:
@@ -121,7 +121,7 @@ def evaluate_recipient(snapshot: dict) -> AddressVerdict:
     if snapshot.get("sudden_dormancy_break"):
         findings.append(RiskFinding("DORMANT_TAKEOVER", 25, "Inactive 180+ days, then drained across multiple tokens."))
 
-    score = min(100, sum(f.points for f in findings))
+    score = max(0, 100 - sum(f.points for f in findings))
     return AddressVerdict(
         snapshot["address"],
         snapshot.get("chain", "evm"),

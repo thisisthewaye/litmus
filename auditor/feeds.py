@@ -1,4 +1,4 @@
-﻿import csv
+import csv
 from pathlib import Path
 
 def normalize_address(chain: str, address: str) -> str:
@@ -12,7 +12,7 @@ def load_blocklist(path_str: str) -> dict[tuple[str, str], str]:
     if not path.exists():
         return {}
     entries: dict[tuple[str, str], str] = {}
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle):
             chain = row["chain"].strip().lower()
             addr = normalize_address(chain, row["address"])

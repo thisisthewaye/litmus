@@ -1,6 +1,10 @@
-﻿.venv/
+.venv/
 .env
 data/llm_profiles.json
 __pycache__/
 *.pyc
 .pytest_cache/
+data/threat_intel.db
+data/blocklist.csv
+data/consolidated_bad_wallets.csv
+data/fbi_binance_2026.txt

@@ -1,4 +1,4 @@
-﻿import time
+import time
 
 class TTLCache:
     def __init__(self, ttl_seconds: int = 120, max_entries: int = 1024) -> None:

@@ -1,4 +1,4 @@
-﻿import httpx
+import httpx
 from auditor.adapters import detect_chain
 from auditor.heuristics import evaluate_recipient, evaluate_sender
 from auditor.sync_feeds import sync_configured_feeds
